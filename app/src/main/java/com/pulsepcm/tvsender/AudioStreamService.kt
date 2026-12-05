@@ -1,3 +1,4 @@
+﻿import okio.ByteString.Companion.toByteString
 package com.pulsepcm.tvsender
 
 import android.Manifest
@@ -216,7 +217,7 @@ class AudioStreamService : Service() {
                     offset += read
                     if (offset == CHUNK_SIZE_BYTES) {
                         if (webSocket.queueSize() <= MAX_WS_QUEUE_BYTES) {
-                            val sent = webSocket.send(ByteString.of(chunkBuffer, 0, CHUNK_SIZE_BYTES))
+                            val sent = webSocket.send(chunkBuffer, 0, CHUNK_SIZE_BYTES.toByteString())
                             if (!sent) {
                                 Log.w(TAG, "WebSocket send returned false; resetting session")
                                 break
@@ -279,3 +280,4 @@ class AudioStreamService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+
