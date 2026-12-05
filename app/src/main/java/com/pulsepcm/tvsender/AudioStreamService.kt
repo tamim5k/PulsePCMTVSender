@@ -217,7 +217,7 @@ class AudioStreamService : Service() {
                     offset += read
                     if (offset == CHUNK_SIZE_BYTES) {
                         if (webSocket.queueSize() <= MAX_WS_QUEUE_BYTES) {
-                            val sent = webSocket.send(chunkBuffer, 0, CHUNK_SIZE_BYTES))
+                            val sent = webSocket.send(chunkBuffer.toByteString(0, offset))
                             if (!sent) {
                                 Log.w(TAG, "WebSocket send returned false; resetting session")
                                 break
