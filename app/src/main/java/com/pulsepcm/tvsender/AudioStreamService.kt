@@ -1,5 +1,5 @@
-﻿import okio.ByteString.Companion.toByteString
-package com.pulsepcm.tvsender
+﻿package com.pulsepcm.tvsender
+import okio.ByteString.Companion.toByteString
 
 import android.Manifest
 import android.annotation.SuppressLint
