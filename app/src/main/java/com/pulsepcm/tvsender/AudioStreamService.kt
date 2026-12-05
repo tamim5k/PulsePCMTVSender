@@ -212,7 +212,7 @@ class AudioStreamService : Service() {
             var offset = 0
 
             while (serviceScope.isActive && isOpen.get() && !closedSignal.isCompleted) {
-                val read = audioRecord.read(chunkBuffer, offset.toByteString(CHUNK_SIZE_BYTES - offset)
+                val read = audioRecord.read(chunkBuffer, offset, CHUNK_SIZE_BYTES - offset)
                 if (read > 0) {
                     offset += read
                     if (offset == CHUNK_SIZE_BYTES) {
@@ -280,5 +280,6 @@ class AudioStreamService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+
 
 
