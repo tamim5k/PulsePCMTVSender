@@ -1,6 +1,6 @@
 ﻿package com.pulsepcm.tvsender
-import okio.ByteString.Companion.toByteString
 
+import okio.ByteString.Companion.toByteString
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
@@ -33,9 +33,9 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okio.ByteString
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.min
 
 class AudioStreamService : Service() {
@@ -45,11 +45,10 @@ class AudioStreamService : Service() {
         private const val CHANNEL_ID = "pulsepcm_audio_stream_channel"
         private const val NOTIFICATION_ID = 1001
 
-        // Audio specification: 16kHz, Mono, 16-bit PCM Little Endian, 20ms chunks
+        // Output specification: 16kHz, Mono, 16-bit PCM Little Endian, 20ms chunks
         private const val SAMPLE_RATE = 16000
-        private const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
         private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
-        private const val CHUNK_SIZE_BYTES = 640 // 16000 * 0.020 * 2 bytes
+        private const val MONO_CHUNK_BYTES = 640 // 16000 * 0.020 * 2 bytes
 
         // Reconnect & backpressure bounds
         private const val INITIAL_BACKOFF_MS = 1_000L
@@ -133,6 +132,51 @@ class AudioStreamService : Service() {
     }
 
     @SuppressLint("MissingPermission")
+    private fun createBestAudioRecord(): Pair<AudioRecord, Boolean>? {
+        val sources = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                add(MediaRecorder.AudioSource.UNPROCESSED)
+            }
+            add(MediaRecorder.AudioSource.CAMCORDER)
+            add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+            add(MediaRecorder.AudioSource.MIC)
+        }
+
+        val configs = listOf(
+            AudioFormat.CHANNEL_IN_STEREO to true,
+            AudioFormat.CHANNEL_IN_MONO to false
+        )
+
+        for ((channelConfig, isStereo) in configs) {
+            val minBufSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, channelConfig, AUDIO_FORMAT)
+            if (minBufSize <= 0) continue
+
+            val readChunkBytes = if (isStereo) MONO_CHUNK_BYTES * 2 else MONO_CHUNK_BYTES
+            val bufferSize = maxOf(minBufSize * 2, readChunkBytes * 8)
+
+            for (source in sources) {
+                try {
+                    val record = AudioRecord(
+                        source,
+                        SAMPLE_RATE,
+                        channelConfig,
+                        AUDIO_FORMAT,
+                        bufferSize
+                    )
+                    if (record.state == AudioRecord.STATE_INITIALIZED) {
+                        Log.i(TAG, "Initialized AudioRecord with source=$source, stereo=$isStereo")
+                        return record to isStereo
+                    }
+                    record.release()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed source=$source stereo=$isStereo: ${e.message}")
+                }
+            }
+        }
+        return null
+    }
+
+    @SuppressLint("MissingPermission")
     private suspend fun streamSession(serverUrl: String): Boolean {
         val openResult = CompletableDeferred<Boolean>()
         val closedSignal = CompletableDeferred<Unit>()
@@ -183,41 +227,36 @@ class AudioStreamService : Service() {
             return false
         }
 
-        val minBufSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_FORMAT)
-        if (minBufSize <= 0) {
-            Log.e(TAG, "Invalid AudioRecord minBufferSize: $minBufSize")
+        val recordSetup = createBestAudioRecord()
+        if (recordSetup == null) {
+            Log.e(TAG, "AudioRecord failed to initialize on all sources")
             webSocket.close(1011, "AudioRecord error")
             return true
         }
 
-        val bufferSize = maxOf(minBufSize * 2, CHUNK_SIZE_BYTES * 8)
-        var audioRecord: AudioRecord? = null
+        val (audioRecord, isStereo) = recordSetup
+        val readChunkSize = if (isStereo) MONO_CHUNK_BYTES * 2 else MONO_CHUNK_BYTES
 
         try {
-            audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                CHANNEL_CONFIG,
-                AUDIO_FORMAT,
-                bufferSize
-            )
-
-            if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-                Log.e(TAG, "AudioRecord failed to initialize")
-                return true
-            }
-
             audioRecord.startRecording()
-            val chunkBuffer = ByteArray(CHUNK_SIZE_BYTES)
+            val rawBuffer = ByteArray(readChunkSize)
+            val monoBuffer = ByteArray(MONO_CHUNK_BYTES)
             var offset = 0
 
             while (serviceScope.isActive && isOpen.get() && !closedSignal.isCompleted) {
-                val read = audioRecord.read(chunkBuffer, offset, CHUNK_SIZE_BYTES - offset)
+                val read = audioRecord.read(rawBuffer, offset, readChunkSize - offset)
                 if (read > 0) {
                     offset += read
-                    if (offset == CHUNK_SIZE_BYTES) {
+                    if (offset == readChunkSize) {
+                        val payload = if (isStereo) {
+                            downmixStereoToMono(rawBuffer, monoBuffer)
+                            monoBuffer
+                        } else {
+                            rawBuffer
+                        }
+
                         if (webSocket.queueSize() <= MAX_WS_QUEUE_BYTES) {
-                            val sent = webSocket.send(chunkBuffer.toByteString(0, offset))
+                            val sent = webSocket.send(payload.toByteString(0, MONO_CHUNK_BYTES))
                             if (!sent) {
                                 Log.w(TAG, "WebSocket send returned false; resetting session")
                                 break
@@ -232,16 +271,31 @@ class AudioStreamService : Service() {
             }
         } finally {
             try {
-                if (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                if (audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     audioRecord.stop()
                 }
             } catch (_: IllegalStateException) {
             }
-            audioRecord?.release()
+            audioRecord.release()
             webSocket.close(1000, "Session ended")
         }
 
         return true
+    }
+
+    private fun downmixStereoToMono(stereo: ByteArray, monoOut: ByteArray) {
+        var i = 0
+        var j = 0
+        while (i + 3 < stereo.size && j + 1 < monoOut.size) {
+            val left = ((stereo[i + 1].toInt() shl 8) or (stereo[i].toInt() and 0xFF)).toShort().toInt()
+            val right = ((stereo[i + 3].toInt() shl 8) or (stereo[i + 2].toInt() and 0xFF)).toShort().toInt()
+            // Pick whichever channel has stronger signal (handles dead Left or Right mic channel)
+            val selected = if (abs(right) > abs(left)) right else left
+            monoOut[j] = (selected and 0xFF).toByte()
+            monoOut[j + 1] = ((selected shr 8) and 0xFF).toByte()
+            i += 4
+            j += 2
+        }
     }
 
     private fun createNotificationChannel() {
@@ -280,6 +334,3 @@ class AudioStreamService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
-
-
-
