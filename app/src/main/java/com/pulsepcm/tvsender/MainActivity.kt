@@ -1,4 +1,4 @@
-﻿package com.pulsepcm.tvsender
+package com.pulsepcm.tvsender
 
 import android.Manifest
 import android.content.Intent
@@ -49,7 +49,7 @@ class MainActivity : ComponentActivity() {
         }
 
         urlInput = EditText(this).apply {
-            hint = "ws://your-server-url/ws"
+            hint = "wss://pulsepcm-relay.onrender.com/ws?role=sender"
             setText(PrefsManager.getServerUrl(this@MainActivity))
         }
 

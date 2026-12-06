@@ -5,7 +5,7 @@ import android.content.Context
 object PrefsManager {
     private const val PREFS_NAME = "pulsepcm_tv_prefs"
     private const val KEY_SERVER_URL = "ws_server_url"
-    const val DEFAULT_SERVER_URL = "wss://210325mic.ai.studio/ws?role=sender"
+    const val DEFAULT_SERVER_URL = "wss://pulsepcm-relay.onrender.com/ws?role=sender"
 
     fun getServerUrl(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

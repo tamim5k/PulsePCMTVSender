@@ -1,4 +1,4 @@
-﻿package com.pulsepcm.tvsender
+package com.pulsepcm.tvsender
 
 import okio.ByteString.Companion.toByteString
 import android.Manifest
