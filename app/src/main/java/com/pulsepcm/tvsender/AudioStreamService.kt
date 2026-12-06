@@ -160,7 +160,7 @@ class AudioStreamService : Service() {
     private suspend fun runLocalTcpServer() {
         while (serviceScope.isActive) {
             try {
-                serverSocket = ServerSocket(LOCAL_TCP_PORT)
+                serverSocket = ServerSocket().apply { reuseAddress = true; bind(java.net.InetSocketAddress(LOCAL_TCP_PORT)) }
                 while (serviceScope.isActive) {
                     val client = serverSocket?.accept() ?: break
                     client.tcpNoDelay = true
@@ -384,3 +384,4 @@ class AudioStreamService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
+
