@@ -7,14 +7,17 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -45,32 +48,66 @@ class AudioStreamService : Service() {
         private const val CHANNEL_ID = "pulsepcm_audio_stream_channel"
         private const val NOTIFICATION_ID = 1001
 
-        // Output specification: 16kHz, Mono, 16-bit PCM Little Endian, 20ms chunks
         private const val SAMPLE_RATE = 16000
         private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
-        private const val MONO_CHUNK_BYTES = 640 // 16000 * 0.020 * 2 bytes
+        private const val MONO_CHUNK_BYTES = 640
 
-        // Reconnect & backpressure bounds
-        private const val INITIAL_BACKOFF_MS = 1_000L
-        private const val MAX_BACKOFF_MS = 30_000L
+        private const val INITIAL_BACKOFF_MS = 500L
+        private const val MAX_BACKOFF_MS = 5_000L
         private const val MAX_WS_QUEUE_BYTES = 64L * 1024L
+        private const val MIC_GAIN_MULTIPLIER = 4
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var streamingLoopJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
-            .pingInterval(15, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .pingInterval(5, TimeUnit.SECONDS)
             .build()
     }
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        acquireLocks()
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireLocks() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PulsePCM::AudioWakeLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(lockMode, "PulsePCM::WifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to acquire wake/wifi locks: ${e.message}")
+        }
+    }
+
+    private fun releaseLocks() {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        } catch (_: Exception) {
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -125,7 +162,6 @@ class AudioStreamService : Service() {
                 backoffMs = INITIAL_BACKOFF_MS
             }
 
-            Log.i(TAG, "Reconnecting in ${backoffMs}ms...")
             delay(backoffMs)
             backoffMs = min(backoffMs * 2, MAX_BACKOFF_MS)
         }
@@ -164,12 +200,10 @@ class AudioStreamService : Service() {
                         bufferSize
                     )
                     if (record.state == AudioRecord.STATE_INITIALIZED) {
-                        Log.i(TAG, "Initialized AudioRecord with source=$source, stereo=$isStereo")
                         return record to isStereo
                     }
                     record.release()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed source=$source stereo=$isStereo: ${e.message}")
+                } catch (_: Exception) {
                 }
             }
         }
@@ -191,7 +225,6 @@ class AudioStreamService : Service() {
 
         val webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i(TAG, "WebSocket connected to $serverUrl")
                 isOpen.set(true)
                 openResult.complete(true)
             }
@@ -201,14 +234,12 @@ class AudioStreamService : Service() {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                Log.w(TAG, "WebSocket closed ($code): $reason")
                 isOpen.set(false)
                 if (!openResult.isCompleted) openResult.complete(false)
                 closedSignal.complete(Unit)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(TAG, "WebSocket failure: ${t.message}")
                 isOpen.set(false)
                 if (!openResult.isCompleted) openResult.complete(false)
                 closedSignal.complete(Unit)
@@ -229,7 +260,6 @@ class AudioStreamService : Service() {
 
         val recordSetup = createBestAudioRecord()
         if (recordSetup == null) {
-            Log.e(TAG, "AudioRecord failed to initialize on all sources")
             webSocket.close(1011, "AudioRecord error")
             return true
         }
@@ -248,24 +278,19 @@ class AudioStreamService : Service() {
                 if (read > 0) {
                     offset += read
                     if (offset == readChunkSize) {
-                        val payload = if (isStereo) {
-                            downmixStereoToMono(rawBuffer, monoBuffer)
-                            monoBuffer
+                        if (isStereo) {
+                            downmixAndBoost(rawBuffer, monoBuffer)
                         } else {
-                            rawBuffer
+                            boostMono(rawBuffer, monoBuffer)
                         }
 
                         if (webSocket.queueSize() <= MAX_WS_QUEUE_BYTES) {
-                            val sent = webSocket.send(payload.toByteString(0, MONO_CHUNK_BYTES))
-                            if (!sent) {
-                                Log.w(TAG, "WebSocket send returned false; resetting session")
-                                break
-                            }
+                            val sent = webSocket.send(monoBuffer.toByteString(0, MONO_CHUNK_BYTES))
+                            if (!sent) break
                         }
                         offset = 0
                     }
                 } else if (read < 0) {
-                    Log.e(TAG, "AudioRecord read error: $read")
                     break
                 }
             }
@@ -283,18 +308,29 @@ class AudioStreamService : Service() {
         return true
     }
 
-    private fun downmixStereoToMono(stereo: ByteArray, monoOut: ByteArray) {
+    private fun downmixAndBoost(stereo: ByteArray, monoOut: ByteArray) {
         var i = 0
         var j = 0
         while (i + 3 < stereo.size && j + 1 < monoOut.size) {
             val left = ((stereo[i + 1].toInt() shl 8) or (stereo[i].toInt() and 0xFF)).toShort().toInt()
             val right = ((stereo[i + 3].toInt() shl 8) or (stereo[i + 2].toInt() and 0xFF)).toShort().toInt()
-            // Pick whichever channel has stronger signal (handles dead Left or Right mic channel)
             val selected = if (abs(right) > abs(left)) right else left
-            monoOut[j] = (selected and 0xFF).toByte()
-            monoOut[j + 1] = ((selected shr 8) and 0xFF).toByte()
+            val boosted = (selected * MIC_GAIN_MULTIPLIER).coerceIn(-32768, 32767)
+            monoOut[j] = (boosted and 0xFF).toByte()
+            monoOut[j + 1] = ((boosted shr 8) and 0xFF).toByte()
             i += 4
             j += 2
+        }
+    }
+
+    private fun boostMono(monoIn: ByteArray, monoOut: ByteArray) {
+        var i = 0
+        while (i + 1 < monoIn.size && i + 1 < monoOut.size) {
+            val sample = ((monoIn[i + 1].toInt() shl 8) or (monoIn[i].toInt() and 0xFF)).toShort().toInt()
+            val boosted = (sample * MIC_GAIN_MULTIPLIER).coerceIn(-32768, 32767)
+            monoOut[i] = (boosted and 0xFF).toByte()
+            monoOut[i + 1] = ((boosted shr 8) and 0xFF).toByte()
+            i += 2
         }
     }
 
@@ -327,6 +363,7 @@ class AudioStreamService : Service() {
     override fun onDestroy() {
         streamingLoopJob?.cancel()
         serviceScope.cancel()
+        releaseLocks()
         okHttpClient.dispatcher.executorService.shutdown()
         okHttpClient.connectionPool.evictAll()
         super.onDestroy()
