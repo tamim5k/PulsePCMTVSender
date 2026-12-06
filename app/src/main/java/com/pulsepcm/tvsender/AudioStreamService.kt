@@ -36,8 +36,13 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.OutputStream
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -51,6 +56,7 @@ class AudioStreamService : Service() {
         private const val SAMPLE_RATE = 16000
         private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
         private const val MONO_CHUNK_BYTES = 640
+        private const val LOCAL_TCP_PORT = 8085
 
         private const val INITIAL_BACKOFF_MS = 500L
         private const val MAX_BACKOFF_MS = 5_000L
@@ -59,9 +65,15 @@ class AudioStreamService : Service() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var streamingLoopJob: Job? = null
+    private var captureJob: Job? = null
+    private var cloudJob: Job? = null
+    private var localServerJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+
+    private val activeWebSocket = AtomicReference<WebSocket?>(null)
+    private val localClients = CopyOnWriteArrayList<Socket>()
+    private var serverSocket: ServerSocket? = null
 
     private val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -98,7 +110,7 @@ class AudioStreamService : Service() {
                 acquire()
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to acquire wake/wifi locks: ${e.message}")
+            Log.w(TAG, "Lock error: ${e.message}")
         }
     }
 
@@ -114,12 +126,11 @@ class AudioStreamService : Service() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            Log.e(TAG, "RECORD_AUDIO permission missing; stopping service.")
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val notification = buildNotification("Streaming microphone audio...")
+        val notification = buildNotification("Local (8085) & Cloud Relay Active")
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         } else {
@@ -129,42 +140,83 @@ class AudioStreamService : Service() {
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start foreground service: ${e.message}", e)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        if (streamingLoopJob?.isActive != true) {
-            streamingLoopJob = serviceScope.launch {
-                runReconnectLoop()
-            }
+        if (localServerJob?.isActive != true) {
+            localServerJob = serviceScope.launch { runLocalTcpServer() }
+        }
+        if (cloudJob?.isActive != true) {
+            cloudJob = serviceScope.launch { runCloudReconnectLoop() }
+        }
+        if (captureJob?.isActive != true) {
+            captureJob = serviceScope.launch { runAudioCaptureLoop() }
         }
 
         return START_STICKY
     }
 
-    private suspend fun runReconnectLoop() {
-        var backoffMs = INITIAL_BACKOFF_MS
+    private suspend fun runLocalTcpServer() {
+        while (serviceScope.isActive) {
+            try {
+                serverSocket = ServerSocket(LOCAL_TCP_PORT)
+                while (serviceScope.isActive) {
+                    val client = serverSocket?.accept() ?: break
+                    client.tcpNoDelay = true
+                    localClients.add(client)
+                }
+            } catch (e: Exception) {
+                delay(2000)
+            } finally {
+                try { serverSocket?.close() } catch (_: Exception) {}
+            }
+        }
+    }
 
+    private suspend fun runCloudReconnectLoop() {
+        var backoffMs = INITIAL_BACKOFF_MS
         while (serviceScope.isActive) {
             val serverUrl = PrefsManager.getServerUrl(applicationContext)
-            var connectedSuccessfully = false
-
-            try {
-                connectedSuccessfully = streamSession(serverUrl)
-            } catch (e: Exception) {
-                Log.w(TAG, "Stream session error: ${e.message}")
+            if (serverUrl.startsWith("ws://") || serverUrl.startsWith("wss://")) {
+                val ok = connectCloudSession(serverUrl)
+                backoffMs = if (ok) INITIAL_BACKOFF_MS else min(backoffMs * 2, MAX_BACKOFF_MS)
             }
-
-            if (!serviceScope.isActive) break
-
-            if (connectedSuccessfully) {
-                backoffMs = INITIAL_BACKOFF_MS
-            }
-
             delay(backoffMs)
-            backoffMs = min(backoffMs * 2, MAX_BACKOFF_MS)
         }
+    }
+
+    private suspend fun connectCloudSession(serverUrl: String): Boolean {
+        val closedSignal = CompletableDeferred<Unit>()
+        val connected = AtomicBoolean(false)
+
+        val request = try {
+            Request.Builder().url(serverUrl).build()
+        } catch (e: Exception) {
+            return false
+        }
+
+        val ws = okHttpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                connected.set(true)
+                activeWebSocket.set(webSocket)
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                activeWebSocket.compareAndSet(webSocket, null)
+                closedSignal.complete(Unit)
+            }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                activeWebSocket.compareAndSet(webSocket, null)
+                closedSignal.complete(Unit)
+            }
+        })
+
+        closedSignal.await()
+        ws.cancel()
+        return connected.get()
     }
 
     @SuppressLint("MissingPermission")
@@ -186,126 +238,81 @@ class AudioStreamService : Service() {
         for ((channelConfig, isStereo) in configs) {
             val minBufSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, channelConfig, AUDIO_FORMAT)
             if (minBufSize <= 0) continue
-
             val readChunkBytes = if (isStereo) MONO_CHUNK_BYTES * 2 else MONO_CHUNK_BYTES
             val bufferSize = maxOf(minBufSize * 2, readChunkBytes * 8)
 
             for (source in sources) {
                 try {
-                    val record = AudioRecord(
-                        source,
-                        SAMPLE_RATE,
-                        channelConfig,
-                        AUDIO_FORMAT,
-                        bufferSize
-                    )
-                    if (record.state == AudioRecord.STATE_INITIALIZED) {
-                        return record to isStereo
-                    }
+                    val record = AudioRecord(source, SAMPLE_RATE, channelConfig, AUDIO_FORMAT, bufferSize)
+                    if (record.state == AudioRecord.STATE_INITIALIZED) return record to isStereo
                     record.release()
-                } catch (_: Exception) {
-                }
+                } catch (_: Exception) {}
             }
         }
         return null
     }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun streamSession(serverUrl: String): Boolean {
-        val openResult = CompletableDeferred<Boolean>()
-        val closedSignal = CompletableDeferred<Unit>()
-        val isOpen = AtomicBoolean(false)
-
-        val request = try {
-            Request.Builder().url(serverUrl).build()
-        } catch (e: IllegalArgumentException) {
-            Log.e(TAG, "Invalid WebSocket URL: $serverUrl", e)
-            return false
-        }
-
-        val webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                isOpen.set(true)
-                openResult.complete(true)
+    private suspend fun runAudioCaptureLoop() {
+        while (serviceScope.isActive) {
+            val setup = createBestAudioRecord()
+            if (setup == null) {
+                delay(2000)
+                continue
             }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                isOpen.set(false)
-                if (!openResult.isCompleted) openResult.complete(false)
-                closedSignal.complete(Unit)
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                isOpen.set(false)
-                if (!openResult.isCompleted) openResult.complete(false)
-                closedSignal.complete(Unit)
-            }
-        })
-
-        val didOpen = try {
-            openResult.await()
-        } catch (e: Exception) {
-            webSocket.cancel()
-            return false
-        }
-
-        if (!didOpen) {
-            webSocket.cancel()
-            return false
-        }
-
-        val recordSetup = createBestAudioRecord()
-        if (recordSetup == null) {
-            webSocket.close(1011, "AudioRecord error")
-            return true
-        }
-
-        val (audioRecord, isStereo) = recordSetup
-        val readChunkSize = if (isStereo) MONO_CHUNK_BYTES * 2 else MONO_CHUNK_BYTES
-
-        try {
-            audioRecord.startRecording()
+            val (audioRecord, isStereo) = setup
+            val readChunkSize = if (isStereo) MONO_CHUNK_BYTES * 2 else MONO_CHUNK_BYTES
             val rawBuffer = ByteArray(readChunkSize)
             val monoBuffer = ByteArray(MONO_CHUNK_BYTES)
             var offset = 0
 
-            while (serviceScope.isActive && isOpen.get() && !closedSignal.isCompleted) {
-                val read = audioRecord.read(rawBuffer, offset, readChunkSize - offset)
-                if (read > 0) {
-                    offset += read
-                    if (offset == readChunkSize) {
-                        if (isStereo) {
-                            downmixAndBoost(rawBuffer, monoBuffer)
-                        } else {
-                            boostMono(rawBuffer, monoBuffer)
-                        }
-
-                        if (webSocket.queueSize() <= MAX_WS_QUEUE_BYTES) {
-                            val sent = webSocket.send(monoBuffer.toByteString(0, MONO_CHUNK_BYTES))
-                            if (!sent) break
-                        }
-                        offset = 0
-                    }
-                } else if (read < 0) {
-                    break
-                }
-            }
-        } finally {
             try {
-                if (audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    audioRecord.stop()
+                audioRecord.startRecording()
+                while (serviceScope.isActive) {
+                    val read = audioRecord.read(rawBuffer, offset, readChunkSize - offset)
+                    if (read > 0) {
+                        offset += read
+                        if (offset == readChunkSize) {
+                            if (isStereo) downmixAndBoost(rawBuffer, monoBuffer) else boostMono(rawBuffer, monoBuffer)
+                            broadcastAudio(monoBuffer)
+                            offset = 0
+                        }
+                    } else if (read < 0) {
+                        break
+                    }
                 }
-            } catch (_: IllegalStateException) {
+            } finally {
+                try {
+                    if (audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) audioRecord.stop()
+                } catch (_: Exception) {}
+                audioRecord.release()
             }
-            audioRecord.release()
-            webSocket.close(1000, "Session ended")
+            delay(500)
+        }
+    }
+
+    private fun broadcastAudio(pcmChunk: ByteArray) {
+        // 1. Send to Cloud WebSocket if connected
+        val ws = activeWebSocket.get()
+        if (ws != null && ws.queueSize() <= MAX_WS_QUEUE_BYTES) {
+            ws.send(pcmChunk.toByteString(0, MONO_CHUNK_BYTES))
         }
 
-        return true
+        // 2. Send to all connected Local Wi-Fi TCP clients
+        for (client in localClients) {
+            try {
+                if (client.isClosed || !client.isConnected) {
+                    localClients.remove(client)
+                } else {
+                    val out: OutputStream = client.getOutputStream()
+                    out.write(pcmChunk)
+                    out.flush()
+                }
+            } catch (e: Exception) {
+                try { client.close() } catch (_: Exception) {}
+                localClients.remove(client)
+            }
+        }
     }
 
     private fun downmixAndBoost(stereo: ByteArray, monoOut: ByteArray) {
@@ -341,11 +348,10 @@ class AudioStreamService : Service() {
                 "Audio Stream Service",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Streams microphone audio to PulsePCM WebSocket server"
+                description = "Streams microphone audio locally and to cloud relay"
                 setShowBadge(false)
             }
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
@@ -361,8 +367,15 @@ class AudioStreamService : Service() {
     }
 
     override fun onDestroy() {
-        streamingLoopJob?.cancel()
+        captureJob?.cancel()
+        cloudJob?.cancel()
+        localServerJob?.cancel()
         serviceScope.cancel()
+        for (client in localClients) {
+            try { client.close() } catch (_: Exception) {}
+        }
+        localClients.clear()
+        try { serverSocket?.close() } catch (_: Exception) {}
         releaseLocks()
         okHttpClient.dispatcher.executorService.shutdown()
         okHttpClient.connectionPool.evictAll()
